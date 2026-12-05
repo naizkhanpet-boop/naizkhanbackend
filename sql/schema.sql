@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS users (
   last_login_at timestamptz
 );
 
+-- Хуучин SMS OTP хүснэгт (одоо ашиглагдахгүй, cron цэвэрлэдэг тул үлдээв)
 CREATE TABLE IF NOT EXISTS otp_codes (
   phone      text PRIMARY KEY,
   code_hash  text NOT NULL,
@@ -140,3 +141,8 @@ ALTER TABLE listings ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
 ALTER TABLE listings ADD COLUMN IF NOT EXISTS deleted_by text;
 ALTER TABLE lost_found ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
 CREATE INDEX IF NOT EXISTS listings_alive_idx ON listings (status, type, created_at DESC) WHERE deleted_at IS NULL;
+
+-- PIN нэвтрэлт (SMS-гүй): утас + 4 оронтой PIN. 5 удаа буруу бол 15 минут түгжинэ.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS pin_hash text;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS failed_attempts int NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS locked_until timestamptz;

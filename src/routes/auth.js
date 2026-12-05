@@ -4,96 +4,126 @@ import bcrypt from 'bcryptjs';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 import { query } from '../db.js';
-import { config } from '../config.js';
-import { ah, badRequest, HttpError } from '../lib/http.js';
+import { ah, HttpError } from '../lib/http.js';
 import { PHONE_REGEX } from '../lib/constants.js';
-import { sendOtpSms } from '../lib/sms.js';
 import { requireUser, requireAdmin, signUserToken, signAdminToken } from '../middleware/auth.js';
 
 const router = Router();
 
-const otpLimiter = rateLimit({ windowMs: 15 * 60_000, limit: 10, standardHeaders: true, legacyHeaders: false });
+const registerLimiter = rateLimit({ windowMs: 60 * 60_000, limit: 10, standardHeaders: true, legacyHeaders: false });
 const loginLimiter = rateLimit({ windowMs: 15 * 60_000, limit: 20, standardHeaders: true, legacyHeaders: false });
+
+const MAX_FAILED = 5;
+const LOCK_MINUTES = 15;
+const BCRYPT_COST = 10;
+
+// Хэт амархан PIN-үүд: 0000–9999 давхар цифр, дараалал
+const WEAK_PINS = new Set([
+  ...Array.from({ length: 10 }, (_, i) => String(i).repeat(4)),
+  '0123', '1234', '2345', '3456', '4567', '5678', '6789',
+  '9876', '8765', '7654', '6543', '5432', '4321', '3210',
+  '1212', '1122', '6969', '2580', '0852'
+]);
 
 const phoneSchema = z.string().trim().regex(PHONE_REGEX, 'Утасны дугаар 8 оронтой байх ёстой');
 const nameSchema = z.string().trim().min(2, 'Нэрээ оруулна уу').max(60, 'Нэр хэт урт байна');
+const pinFormat = z.string().trim().regex(/^\d{4}$/, 'PIN 4 оронтой тоо байх ёстой');
+const newPinSchema = pinFormat.refine((p) => !WEAK_PINS.has(p), 'Хэт амархан PIN байна. Өөр PIN сонгоно уу');
 
-const OTP_TTL_MS = 5 * 60_000;
-const OTP_RESEND_MS = 60_000;
-const OTP_MAX_ATTEMPTS = 5;
+// Байхгүй хэрэглэгч дээр ч bcrypt ажиллуулж, хариуны хугацаагаар дугаар таах боломжийг хаана
+const DUMMY_HASH = bcrypt.hashSync('dummy-pin', BCRYPT_COST);
+const INVALID_LOGIN = 'Утасны дугаар эсвэл PIN буруу байна';
 
-// 1-р алхам: утас (+ нэр) → SMS код
+const publicUser = (u) => ({ id: u.id, name: u.name, phone: u.phone });
+
+function minutesLeft(lockedUntil) {
+  return Math.max(1, Math.ceil((new Date(lockedUntil).getTime() - Date.now()) / 60_000));
+}
+
+function randomPin() {
+  let pin;
+  do {
+    pin = String(crypto.randomInt(0, 10000)).padStart(4, '0');
+  } while (WEAK_PINS.has(pin));
+  return pin;
+}
+
+// Бүртгүүлэх: нэр + утас + PIN
 router.post(
-  '/request-otp',
-  otpLimiter,
+  '/register',
+  registerLimiter,
   ah(async (req, res) => {
-    const phone = phoneSchema.parse(req.body.phone);
+    const body = z.object({ name: nameSchema, phone: phoneSchema, pin: newPinSchema }).parse(req.body);
 
-    const { rows: existing } = await query('SELECT created_at FROM otp_codes WHERE phone = $1', [phone]);
-    if (existing[0] && Date.now() - new Date(existing[0].created_at).getTime() < OTP_RESEND_MS) {
-      throw new HttpError(429, 'Код дөнгөж илгээсэн. 1 минутын дараа дахин оролдоно уу.');
+    const { rows: existing } = await query('SELECT id, pin_hash FROM users WHERE phone = $1', [body.phone]);
+    if (existing[0]) {
+      throw new HttpError(
+        409,
+        existing[0].pin_hash
+          ? 'Энэ дугаар бүртгэлтэй байна. "Нэвтрэх" хэсгээр орно уу.'
+          : 'Энэ дугаар бүртгэлтэй боловч PIN тохируулаагүй байна. Админд хандаж PIN авна уу.'
+      );
     }
 
-    const code = String(crypto.randomInt(100000, 1000000));
-    const codeHash = await bcrypt.hash(code, 8);
-    await query(
-      `INSERT INTO otp_codes (phone, code_hash, expires_at, attempts, created_at)
-       VALUES ($1, $2, $3, 0, now())
-       ON CONFLICT (phone) DO UPDATE SET code_hash = EXCLUDED.code_hash, expires_at = EXCLUDED.expires_at,
-         attempts = 0, created_at = now()`,
-      [phone, codeHash, new Date(Date.now() + OTP_TTL_MS)]
+    const pinHash = await bcrypt.hash(body.pin, BCRYPT_COST);
+    const { rows } = await query(
+      `INSERT INTO users (name, phone, pin_hash, last_login_at)
+       VALUES ($1, $2, $3, now())
+       ON CONFLICT (phone) DO NOTHING
+       RETURNING *`,
+      [body.name, body.phone, pinHash]
     );
+    if (!rows[0]) throw new HttpError(409, 'Энэ дугаар бүртгэлтэй байна. "Нэвтрэх" хэсгээр орно уу.');
 
-    await sendOtpSms(phone, code);
-
-    const { rows: users } = await query('SELECT 1 FROM users WHERE phone = $1', [phone]);
-    res.json({
-      ok: true,
-      isNewUser: users.length === 0,
-      ...(config.otpDevMode ? { devCode: code } : {})
-    });
+    res.status(201).json({ token: signUserToken(rows[0].id), user: publicUser(rows[0]) });
   })
 );
 
-// 2-р алхам: код шалгаад нэвтрүүлнэ. Шинэ хэрэглэгч бол нэр заавал.
+// Нэвтрэх: утас + PIN
 router.post(
-  '/verify-otp',
+  '/login',
   loginLimiter,
   ah(async (req, res) => {
-    const body = z
-      .object({ phone: phoneSchema, code: z.string().trim().regex(/^\d{6}$/, '6 оронтой код оруулна уу'), name: z.string().optional() })
-      .parse(req.body);
+    const body = z.object({ phone: phoneSchema, pin: pinFormat }).parse(req.body);
 
-    const { rows } = await query('SELECT * FROM otp_codes WHERE phone = $1', [body.phone]);
-    const otp = rows[0];
-    if (!otp || new Date(otp.expires_at).getTime() < Date.now()) {
-      throw badRequest('Кодын хугацаа дууссан. Шинэ код авна уу.');
-    }
-    if (otp.attempts >= OTP_MAX_ATTEMPTS) {
-      throw new HttpError(429, 'Хэт олон удаа буруу оруулсан. Шинэ код авна уу.');
-    }
-    const ok = await bcrypt.compare(body.code, otp.code_hash);
-    if (!ok) {
-      await query('UPDATE otp_codes SET attempts = attempts + 1 WHERE phone = $1', [body.phone]);
-      throw badRequest('Код буруу байна');
-    }
+    const { rows } = await query('SELECT * FROM users WHERE phone = $1', [body.phone]);
+    const user = rows[0];
 
-    let { rows: users } = await query('SELECT * FROM users WHERE phone = $1', [body.phone]);
-    let user = users[0];
     if (!user) {
-      const name = nameSchema.parse(body.name);
-      ({ rows: users } = await query('INSERT INTO users (name, phone, last_login_at) VALUES ($1, $2, now()) RETURNING *', [
-        name,
-        body.phone
-      ]));
-      user = users[0];
-    } else {
-      if (user.is_blocked) throw new HttpError(403, 'Таны бүртгэл хаагдсан байна');
-      await query('UPDATE users SET last_login_at = now() WHERE id = $1', [user.id]);
+      await bcrypt.compare(body.pin, DUMMY_HASH);
+      throw new HttpError(401, INVALID_LOGIN);
     }
-    await query('DELETE FROM otp_codes WHERE phone = $1', [body.phone]);
 
-    res.json({ token: signUserToken(user.id), user: { id: user.id, name: user.name, phone: user.phone } });
+    if (user.locked_until && new Date(user.locked_until).getTime() > Date.now()) {
+      throw new HttpError(429, `Хэт олон удаа буруу оруулсан. ${minutesLeft(user.locked_until)} минутын дараа дахин оролдоно уу.`);
+    }
+
+    if (!user.pin_hash) {
+      throw new HttpError(403, 'Таны бүртгэлд PIN тохируулаагүй байна. Админд хандаж PIN авна уу.');
+    }
+
+    const ok = await bcrypt.compare(body.pin, user.pin_hash);
+    if (!ok) {
+      const { rows: upd } = await query(
+        `UPDATE users SET
+           failed_attempts = CASE WHEN failed_attempts + 1 >= $2::int THEN 0 ELSE failed_attempts + 1 END,
+           locked_until    = CASE WHEN failed_attempts + 1 >= $2::int THEN now() + interval '${LOCK_MINUTES} minutes' ELSE locked_until END
+         WHERE id = $1
+         RETURNING failed_attempts, locked_until`,
+        [user.id, MAX_FAILED]
+      );
+      const state = upd[0];
+      if (state.locked_until && new Date(state.locked_until).getTime() > Date.now()) {
+        throw new HttpError(429, `Хэт олон удаа буруу оруулсан. ${LOCK_MINUTES} минутын дараа дахин оролдоно уу.`);
+      }
+      const left = MAX_FAILED - state.failed_attempts;
+      throw new HttpError(401, `${INVALID_LOGIN}. ${left} оролдлого үлдлээ.`);
+    }
+
+    if (user.is_blocked) throw new HttpError(403, 'Таны бүртгэл хаагдсан байна');
+
+    await query('UPDATE users SET failed_attempts = 0, locked_until = NULL, last_login_at = now() WHERE id = $1', [user.id]);
+    res.json({ token: signUserToken(user.id), user: publicUser(user) });
   })
 );
 
@@ -116,6 +146,22 @@ router.patch(
   })
 );
 
+// Хэрэглэгч өөрөө PIN солих (админаас түр PIN авсны дараа)
+router.patch(
+  '/me/pin',
+  requireUser,
+  loginLimiter,
+  ah(async (req, res) => {
+    const body = z.object({ currentPin: pinFormat, newPin: newPinSchema }).parse(req.body);
+    const { rows } = await query('SELECT pin_hash FROM users WHERE id = $1', [req.user.id]);
+    const ok = rows[0]?.pin_hash ? await bcrypt.compare(body.currentPin, rows[0].pin_hash) : false;
+    if (!ok) throw new HttpError(401, 'Одоогийн PIN буруу байна');
+    const pinHash = await bcrypt.hash(body.newPin, BCRYPT_COST);
+    await query('UPDATE users SET pin_hash = $1, failed_attempts = 0, locked_until = NULL WHERE id = $2', [pinHash, req.user.id]);
+    res.json({ ok: true });
+  })
+);
+
 // Super admin нэвтрэх
 router.post(
   '/admin/login',
@@ -131,5 +177,23 @@ router.post(
 );
 
 router.get('/admin/me', requireAdmin, (req, res) => res.json({ admin: req.admin }));
+
+// Админ: хэрэглэгчийн PIN-ийг шинэчилж түр PIN буцаана (PIN мартсан үед)
+router.post(
+  '/admin/users/:id/reset-pin',
+  requireAdmin,
+  ah(async (req, res) => {
+    const id = z.string().uuid('ID буруу').parse(req.params.id);
+    const pin = randomPin();
+    const pinHash = await bcrypt.hash(pin, BCRYPT_COST);
+    const { rows } = await query(
+      `UPDATE users SET pin_hash = $1, failed_attempts = 0, locked_until = NULL
+       WHERE id = $2 RETURNING id, name, phone`,
+      [pinHash, id]
+    );
+    if (!rows[0]) throw new HttpError(404, 'Хэрэглэгч олдсонгүй');
+    res.json({ pin, user: rows[0] });
+  })
+);
 
 export default router;
