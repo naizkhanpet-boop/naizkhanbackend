@@ -12,7 +12,7 @@ import {
   PAID_FRAMES,
   PHONE_REGEX
 } from '../lib/constants.js';
-import { getSettings, priceFor } from '../lib/settings.js';
+import { countOpenAdopts, getSettings, isFirstFreeEligible, priceFor } from '../lib/settings.js';
 import { toListing, toPayment } from '../lib/mappers.js';
 import { destroyImages } from '../lib/cloudinary.js';
 import { requireUser, optionalUser } from '../middleware/auth.js';
@@ -98,6 +98,13 @@ const createSchema = z
   });
 
 const updateSchema = z.object({ ...fields, images: fields.images.optional() }).partial();
+
+const quoteSchema = z.object({
+  type: z.enum(LISTING_TYPES),
+  category: z.string(),
+  frame: z.enum(ALL_FRAMES).default('paw'),
+  price: nullableInt(0, 1_000_000_000).optional()
+});
 
 // Устгагдаагүй зарууд л
 const ALIVE = 'l.deleted_at IS NULL';
@@ -191,6 +198,22 @@ router.get(
   })
 );
 
+// ---------- Үнийн тооцоо (зар оруулах формын "Төлбөр" алхамд) ----------
+
+router.post(
+  '/quote',
+  requireUser,
+  ah(async (req, res) => {
+    const data = quoteSchema.parse(req.body);
+    if (data.type !== 'pet') data.frame = 'paw';
+    const settings = await getSettings();
+    const isAdopt = data.type === 'pet' && data.category === 'adopt';
+    const firstFree = !isAdopt && (await isFirstFreeEligible({ query }, req.user.id, settings));
+    const pricing = priceFor({ ...data, price: isAdopt ? null : data.price ?? null }, settings, { firstFree });
+    res.json(pricing);
+  })
+);
+
 // ---------- Миний зарууд ----------
 
 router.get(
@@ -241,16 +264,32 @@ router.post(
     if (data.type !== 'pet') data.frame = 'paw'; // frame зөвхөн амьтны зарт
     const settings = await getSettings();
     const isAdopt = data.type === 'pet' && data.category === 'adopt';
-    const { amount, breakdown } = priceFor(data, settings);
+    if (isAdopt) data.price = null; // үрчлүүлэх зарт үнэ байхгүй
 
     // Бүх шинэ зар (амьтан, бараа, үйлчилгээ) админы шалгалтад орно.
     // Төлбөртэй бол хүлээгдэж буй төлбөр үүснэ — админ батлахад хамт баталгаажна.
     const result = await tx(async (client) => {
+      // Нэг хэрэглэгчийн зэрэг хүсэлтийг дараалуулна (анхны үнэгүй зар, үрчлэлтийн хязгаарыг давхар ашиглахаас сэргийлнэ)
+      await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [req.user.id]);
+
+      if (isAdopt) {
+        const max = Number(settings.adopt_max_active ?? 3);
+        const open = await countOpenAdopts(client, req.user.id);
+        if (open >= max) {
+          throw badRequest(
+            `Нэг хэрэглэгч зэрэг ${max} хүртэл үрчлүүлэх зартай байна. Үрчлэгдсэн амьтны зарыг "Зарагдсан" гэж тэмдэглэх эсвэл устгана уу.`
+          );
+        }
+      }
+
+      const firstFree = !isAdopt && (await isFirstFreeEligible(client, req.user.id, settings));
+      const pricing = priceFor(data, settings, { firstFree });
+
       const urlMap = await resolveNewUploads(client, data.images, req.user.id);
       const { rows } = await client.query(
         `INSERT INTO listings (user_id, type, category, animal, title, description, breed, age_months, gender,
-           vaccinated, has_documents, price, district, contact_phone, frame, status, expires_at, attrs)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'pending_review',NULL,$16::jsonb) RETURNING *`,
+           vaccinated, has_documents, price, district, contact_phone, frame, status, expires_at, attrs, first_free)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'pending_review',NULL,$16::jsonb,$17) RETURNING *`,
         [
           req.user.id,
           data.type,
@@ -267,7 +306,8 @@ router.post(
           data.district,
           data.contactPhone,
           data.frame,
-          JSON.stringify(attrs)
+          JSON.stringify(attrs),
+          pricing.firstFree
         ]
       );
       const listing = rows[0];
@@ -280,15 +320,15 @@ router.post(
         ]);
       }
       let payment = null;
-      if (amount > 0) {
+      if (pricing.amount > 0) {
         const { rows: p } = await client.query(
           `INSERT INTO payments (user_id, listing_id, kind, amount, breakdown, reference_code)
            VALUES ($1,$2,'new',$3,$4::jsonb,$5) RETURNING *`,
-          [req.user.id, listing.id, amount, JSON.stringify(breakdown), referenceCode()]
+          [req.user.id, listing.id, pricing.amount, JSON.stringify(pricing.breakdown), referenceCode()]
         );
         payment = p[0];
       }
-      return { listing, payment };
+      return { listing, payment, pricing };
     });
 
     notifyNewListing(result.listing, req.user, result.payment);
@@ -296,14 +336,15 @@ router.post(
     res.status(201).json({
       listing: toListing(result.listing, images),
       payment: toPayment(result.payment),
-      bank: result.payment ? settings.bank_info : null
+      bank: result.payment ? settings.bank_info : null,
+      firstFree: result.pricing.firstFree
     });
   })
 );
 
 // ---------- Засах ----------
 // Идэвхтэй зарыг засвал → дахин шалгалтад (төлбөргүй, үлдсэн хугацаа хадгалагдана)
-// Татгалзсан зарыг засвал → дахин илгээгдэнэ (өмнө нь төлөөгүй бол шинэ төлбөр үүснэ)
+// Татгалзсан зарыг засвал → дахин илгээгдэнэ (өмнө нь төлөөгүй бол шинэ төлбөр үүснэ; анхны үнэгүй зар бол суурь үнэ 0 хэвээр)
 
 router.patch(
   '/:id',
@@ -357,7 +398,7 @@ router.patch(
         await client.query(`UPDATE listings SET ${sets.join(', ')}, updated_at = now() WHERE id = $${params.length}`, params);
       }
 
-      // Татгалзсан зарыг дахин илгээх: баталгаажсан "new" төлбөр байхгүй бол шинээр төлбөр үүсгэнэ
+      // Татгалзсан зарыг дахин илгээх: баталгаажсан/хүлээгдэж буй "new" төлбөр байхгүй бол шинээр төлбөр үүсгэнэ
       if (changed && listing.status === 'rejected') {
         const { rows: paid } = await client.query(
           `SELECT 1 FROM payments WHERE listing_id = $1 AND kind = 'new' AND status IN ('confirmed', 'pending')`,
@@ -365,7 +406,8 @@ router.patch(
         );
         if (!paid.length) {
           const settings = await getSettings();
-          const { amount, breakdown } = priceFor(listing, settings);
+          const current = { ...listing, price: data.price !== undefined && !isAdopt ? data.price : listing.price };
+          const { amount, breakdown } = priceFor(current, settings, { firstFree: listing.first_free === true });
           if (amount > 0) {
             const { rows: p } = await client.query(
               `INSERT INTO payments (user_id, listing_id, kind, amount, breakdown, reference_code)
@@ -409,7 +451,7 @@ router.patch(
   })
 );
 
-// Зарагдсан гэж тэмдэглэх
+// Зарагдсан / үрчлэгдсэн гэж тэмдэглэх
 router.post(
   '/:id/sold',
   requireUser,
@@ -421,7 +463,7 @@ router.post(
   })
 );
 
-// Сунгах — шинэ төлбөр үүсгэнэ (үнэгүй бол шууд сунгана)
+// Сунгах — шинэ төлбөр үүсгэнэ (үнэгүй бол шууд сунгана). Сунгалтад анхны зарын хөнгөлөлт үйлчлэхгүй.
 router.post(
   '/:id/renew',
   requireUser,

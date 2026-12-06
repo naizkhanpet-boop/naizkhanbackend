@@ -1,15 +1,26 @@
 import { query } from '../db.js';
 
-// Анхны утгууд. Super admin-аас өөрчилнө.
-// ⚠️ frame_prices — жишээ үнэ. Өөрийн үнээ super admin > Тохиргоо хэсэгт оруул.
+// Анхны утгууд. Super admin-аас өөрчилнө (DB-д утга байвал тэр нь давуу).
 export const DEFAULT_SETTINGS = {
-  listing_price: 5000, // амьтны зар
-  product_price: 3000, // бараа
+  listing_price: 5000, // амьтны зар (үнэ нь босгоос дээш)
+  listing_price_low: 3000, // амьтны зар (үнэ нь босго хүртэл)
+  low_price_threshold: 100000, // энэ үнэ хүртэлх амьтанд хямд үнэ
+  product_price: 2000, // бараа (хувь хүн)
   service_price: 15000, // үйлчилгээ (сарын байршуулалт)
   listing_days: 30,
   adopt_price: 0,
+  adopt_max_active: 3, // нэг хэрэглэгчийн зэрэг идэвхтэй үрчлүүлэх зар
+  first_listing_free: true, // хэрэглэгч бүрийн анхны төлбөртэй зарын суурь үнэ үнэгүй
   frame_prices: { gold: 3000, stars: 3000, rainbow: 3000, hearts: 3000, vip: 5000 },
   bank_info: { bank: 'Голомт банк', account: '3005157476', holder: '', note: 'Гүйлгээний утга дээр лавлах кодоо заавал бичнэ үү.' }
+};
+
+const FRAME_NAMES = {
+  gold: 'Алтан гялбаа',
+  stars: 'Одот гялбаа',
+  rainbow: 'Солонго',
+  hearts: 'Зүрхэн бороо',
+  vip: 'VIP титэм'
 };
 
 let cache = null;
@@ -39,17 +50,58 @@ export async function updateSettings(patch) {
   return getSettings();
 }
 
-/** Зарын үнэ тооцоолох: суурь үнэ + төлбөртэй frame */
-export function priceFor({ type, category, frame }, settings) {
-  let base;
-  if (type === 'product') base = Number(settings.product_price ?? 3000);
-  else if (type === 'service') base = Number(settings.service_price ?? 15000);
-  else if (category === 'adopt') base = Number(settings.adopt_price);
-  else base = Number(settings.listing_price);
-  // Frame зөвхөн амьтны зарт
-  const frameFee = type === 'pet' ? Number(settings.frame_prices?.[frame] || 0) : 0;
+/** Зарын суурь үнэ (frame-гүй, хөнгөлөлтгүй) */
+export function basePrice({ type, category, price }, settings) {
+  if (type === 'product') return Number(settings.product_price ?? 2000);
+  if (type === 'service') return Number(settings.service_price ?? 15000);
+  if (category === 'adopt') return Number(settings.adopt_price ?? 0);
+  const threshold = Number(settings.low_price_threshold ?? 100000);
+  const p = price === null || price === undefined || price === '' ? null : Number(price);
+  if (p !== null && !Number.isNaN(p) && p <= threshold) return Number(settings.listing_price_low ?? 3000);
+  return Number(settings.listing_price ?? 5000);
+}
+
+/**
+ * Зарын төлбөр: суурь үнэ + төлбөртэй frame.
+ * firstFree=true бол суурь үнэ 0 (frame-ийн төлбөр хэвээр).
+ */
+export function priceFor(listing, settings, { firstFree = false } = {}) {
+  const fullBase = basePrice(listing, settings);
+  const appliedFree = firstFree && fullBase > 0;
+  const base = appliedFree ? 0 : fullBase;
+  const frameFee = listing.type === 'pet' ? Number(settings.frame_prices?.[listing.frame] || 0) : 0;
+  const days = settings.listing_days;
+  const label = listing.type === 'service' ? `Үйлчилгээний хуудас (${days} хоног)` : `Зар байршуулах (${days} хоног)`;
+
   const breakdown = [];
-  if (base > 0) breakdown.push({ label: `Зар байршуулах (${settings.listing_days} хоног)`, amount: base });
-  if (frameFee > 0) breakdown.push({ label: `Төлбөртэй frame: ${frame}`, amount: frameFee });
-  return { amount: base + frameFee, breakdown };
+  if (appliedFree) breakdown.push({ label: `${label} — анхны зар үнэгүй`, amount: 0 });
+  else if (base > 0) breakdown.push({ label, amount: base });
+  if (frameFee > 0) breakdown.push({ label: `Төлбөртэй frame: ${FRAME_NAMES[listing.frame] || listing.frame}`, amount: frameFee });
+
+  return { amount: base + frameFee, breakdown, firstFree: appliedFree };
+}
+
+/**
+ * Хэрэглэгч анхны үнэгүй зараа ашиглах эрхтэй эсэх.
+ * Үрчлүүлэхээс бусад зар (устгасан ч гэсэн) нэг ч удаа оруулж байгаагүй бол эрхтэй —
+ * устгаад дахин оруулж үнэгүй авахыг хаана.
+ */
+export async function isFirstFreeEligible(client, userId, settings) {
+  if (settings.first_listing_free === false) return false;
+  const { rows } = await client.query(
+    `SELECT 1 FROM listings WHERE user_id = $1 AND NOT (type = 'pet' AND category = 'adopt') LIMIT 1`,
+    [userId]
+  );
+  return rows.length === 0;
+}
+
+/** Шалгалт хүлээж буй болон идэвхтэй үрчлүүлэх зарын тоо */
+export async function countOpenAdopts(client, userId) {
+  const { rows } = await client.query(
+    `SELECT count(*)::int AS n FROM listings
+     WHERE user_id = $1 AND type = 'pet' AND category = 'adopt' AND deleted_at IS NULL
+       AND status IN ('pending_review', 'active')`,
+    [userId]
+  );
+  return rows[0].n;
 }
