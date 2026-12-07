@@ -9,6 +9,7 @@ import listingRoutes from './routes/listings.js';
 import lostFoundRoutes from './routes/lostFound.js';
 import metaRoutes from './routes/meta.js';
 import adminRoutes from './routes/admin.js';
+import subscriptionsRouter from './routes/subscriptions.js';
 
 export function createApp() {
   const app = express();
@@ -33,6 +34,7 @@ export function createApp() {
   app.use('/api/lost-found', lostFoundRoutes);
   app.use('/api/admin', adminRoutes);
   app.use('/api', metaRoutes);
+  app.use('/api/subscriptions', subscriptionsRouter);
 
   app.use((_req, res) => res.status(404).json({ error: 'Endpoint олдсонгүй' }));
   app.use(errorHandler);

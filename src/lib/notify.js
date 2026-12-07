@@ -28,7 +28,7 @@ export function layout(title, rows, buttonText, buttonUrl) {
   return `<!doctype html><html><body style="margin:0;background:#FBF6EE;font-family:Arial,sans-serif">
   <div style="max-width:520px;margin:0 auto;padding:24px">
     <div style="background:#ffffff;border-radius:20px;padding:24px;border:2px solid #F1E4D2">
-      <div style="font-size:13px;font-weight:700;color:#C0504A;letter-spacing:.5px">NAIZKHAN.LOVE · АДМИН</div>
+      <div style="font-size:13px;font-weight:700;color:#C0504A;letter-spacing:.5px">NAIZKHAN.SHOP · АДМИН</div>
       <h1 style="margin:8px 0 16px;font-size:22px;color:#6B3A1F">${esc(title)}</h1>
       <table style="width:100%;border-collapse:collapse">${rowHtml}</table>
       ${
@@ -113,6 +113,24 @@ export function notifyRenewal(listing, user, payment) {
     `${config.notify.adminUrl}/payments`
   );
   fire(sendAdminEmail(`🔁 Сунгалт: ${listing.title} · ${money(payment.amount)} · ${payment.reference_code}`, html));
+}
+
+/** Багцын захиалга — гүйлгээний утга нь хэрэглэгчийн утасны дугаар */
+export function notifySubscriptionRequest(planLabel, months, user, payment) {
+  const html = layout(
+    'Багцын захиалга — төлбөр хүлээгдэж байна',
+    [
+      ['Багц', planLabel],
+      ['Хугацаа', `${months} сар`],
+      ['Хэрэглэгч', `${user.name} · ${user.phone}`],
+      ['Төлөх дүн', money(payment.amount)],
+      ['Гүйлгээний утга', user.phone],
+      ['Шалгах', 'Банкны хуулгад энэ дугаар, яг энэ дүнгээр орсон эсэхийг шалгаад Төлбөр хэсэгт "Батлах" дарна']
+    ],
+    'Төлбөрүүд рүү орох',
+    `${config.notify.adminUrl}/payments`
+  );
+  fire(sendAdminEmail(`💼 Багцын захиалга: ${planLabel} · ${months} сар · ${money(payment.amount)} · ${user.phone}`, html));
 }
 
 /** Шинэ алга болсон / олдсон зар (шалгалтгүй нийтлэгдсэн — мэдээлэлд) */

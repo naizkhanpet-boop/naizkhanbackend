@@ -5,7 +5,7 @@ import { query, tx } from '../db.js';
 import { ah, badRequest, notFound, pageParams, referenceCode } from '../lib/http.js';
 import { LISTING_STATUSES, LISTING_TYPES, PAID_FRAMES } from '../lib/constants.js';
 import { getSettings, updateSettings } from '../lib/settings.js';
-import { PLANS, PLAN_IDS, planAmount } from '../lib/plans.js';
+import { PLANS, PLAN_IDS, grantSubscription, planAmount, planList } from '../lib/plans.js';
 import { toListing, toLostFound, toPayment, toSubscription } from '../lib/mappers.js';
 import { approveListing, rejectListing } from '../lib/review.js';
 import { requireAdmin } from '../middleware/auth.js';
@@ -31,6 +31,7 @@ router.get(
         (SELECT count(*)::int FROM payments WHERE status = 'pending') AS pending_payments,
         (SELECT count(*)::int FROM listings WHERE deleted_at IS NULL AND status = 'pending_review') AS pending_reviews,
         (SELECT count(*)::int FROM payments WHERE status = 'pending' AND kind = 'renew') AS pending_renewals,
+        (SELECT count(*)::int FROM payments WHERE status = 'pending' AND kind = 'subscription') AS pending_subscriptions,
         (SELECT count(*)::int FROM subscriptions WHERE cancelled_at IS NULL AND expires_at > now()) AS active_subscriptions,
         (SELECT count(*)::int FROM subscriptions WHERE cancelled_at IS NULL AND expires_at > now() AND expires_at < now() + interval '3 days') AS expiring_subscriptions,
         (SELECT COALESCE(sum(amount), 0)::int FROM payments WHERE status = 'confirmed'
@@ -80,7 +81,7 @@ router.get(
   })
 );
 
-// Төлбөр батлах → зар идэвхжинэ / сунгагдана
+// Төлбөр батлах → зар идэвхжинэ / сунгагдана / багц идэвхжинэ
 router.post(
   '/payments/:id/confirm',
   ah(async (req, res) => {
@@ -96,7 +97,17 @@ router.post(
         `UPDATE payments SET status = 'confirmed', confirmed_by = $1, confirmed_at = now() WHERE id = $2 RETURNING *`,
         [req.admin.id, p.id]
       );
-      if (p.listing_id) {
+      if (p.kind === 'subscription') {
+        if (!p.plan || !PLANS[p.plan]) throw badRequest('Энэ төлбөрт багцын мэдээлэл алга');
+        await grantSubscription(client, {
+          userId: p.user_id,
+          planId: p.plan,
+          months: p.months || 1,
+          amount: p.amount,
+          note: `Төлбөр ${p.reference_code}`,
+          adminId: req.admin.id
+        });
+      } else if (p.listing_id) {
         if (p.kind === 'new') {
           const { rows: l } = await client.query('SELECT status FROM listings WHERE id = $1', [p.listing_id]);
           if (l[0]?.status === 'pending_review') await approveListing(client, p.listing_id, req.admin.id, days);
@@ -352,18 +363,10 @@ router.post(
   })
 );
 
-// ---------- Багц (гараар идэвхжүүлэх) ----------
+// ---------- Багц ----------
 router.get(
   '/plans',
-  ah(async (_req, res) => {
-    res.json({
-      plans: PLAN_IDS.map((id) => ({
-        id,
-        ...PLANS[id],
-        prices: { 1: planAmount(id, 1), 3: planAmount(id, 3), 6: planAmount(id, 6), 12: planAmount(id, 12) }
-      }))
-    });
-  })
+  ah(async (_req, res) => res.json({ plans: planList() }))
 );
 
 router.get(
@@ -381,6 +384,7 @@ router.get(
   })
 );
 
+// Гараар багц өгөх (Facebook-ээр хандсан, урамшуулал г.м.)
 router.post(
   '/users/:id/subscriptions',
   ah(async (req, res) => {
@@ -399,46 +403,27 @@ router.post(
     const sub = await tx(async (client) => {
       const { rows: u } = await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [req.params.id]);
       if (!u[0]) throw notFound('Хэрэглэгч олдсонгүй');
-
-      const { rows: existing } = await client.query(
-        `SELECT * FROM subscriptions WHERE user_id = $1 AND plan = $2 AND cancelled_at IS NULL AND expires_at > now()
-         ORDER BY expires_at DESC LIMIT 1 FOR UPDATE`,
-        [req.params.id, body.plan]
-      );
-
-      let row;
-      if (existing[0]) {
-        const { rows } = await client.query(
-          `UPDATE subscriptions SET expires_at = expires_at + make_interval(months => $1::int),
-             amount = amount + $2, note = COALESCE($3, note)
-           WHERE id = $4 RETURNING *`,
-          [body.months, amount, body.note || null, existing[0].id]
-        );
-        row = rows[0];
-        await client.query(`UPDATE listings SET expires_at = $1, updated_at = now() WHERE subscription_id = $2 AND status = 'active'`, [
-          row.expires_at,
-          row.id
-        ]);
-      } else {
-        const { rows } = await client.query(
-          `INSERT INTO subscriptions (user_id, plan, starts_at, expires_at, amount, note, created_by)
-           VALUES ($1, $2, now(), now() + make_interval(months => $3::int), $4, $5, $6) RETURNING *`,
-          [req.params.id, body.plan, body.months, amount, body.note || null, req.admin.id]
-        );
-        row = rows[0];
-      }
-
+      const row = await grantSubscription(client, {
+        userId: req.params.id,
+        planId: body.plan,
+        months: body.months,
+        amount,
+        note: body.note || null,
+        adminId: req.admin.id
+      });
       if (amount > 0) {
         await client.query(
-          `INSERT INTO payments (user_id, listing_id, kind, amount, breakdown, reference_code, status, note, confirmed_by, confirmed_at)
-           VALUES ($1, NULL, 'subscription', $2, $3::jsonb, $4, 'confirmed', $5, $6, now())`,
+          `INSERT INTO payments (user_id, listing_id, kind, amount, breakdown, reference_code, status, note, confirmed_by, confirmed_at, plan, months)
+           VALUES ($1, NULL, 'subscription', $2, $3::jsonb, $4, 'confirmed', $5, $6, now(), $7, $8)`,
           [
             req.params.id,
             amount,
             JSON.stringify([{ label: `Багц: ${plan.label} · ${body.months} сар`, amount }]),
             referenceCode(),
             body.note || null,
-            req.admin.id
+            req.admin.id,
+            body.plan,
+            body.months
           ]
         );
       }
