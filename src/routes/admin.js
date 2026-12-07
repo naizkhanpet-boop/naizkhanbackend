@@ -1,433 +1,328 @@
-import { Router } from 'express';
-import bcrypt from 'bcryptjs';
-import { z } from 'zod';
-import { query, tx } from '../db.js';
-import { ah, badRequest, notFound, pageParams } from '../lib/http.js';
-import { LISTING_STATUSES, LISTING_TYPES, PAID_FRAMES } from '../lib/constants.js';
-import { getSettings, updateSettings } from '../lib/settings.js';
-import { toListing, toLostFound, toPayment } from '../lib/mappers.js';
-import { approveListing, rejectListing } from '../lib/review.js';
-import { requireAdmin } from '../middleware/auth.js';
+'use client';
 
-const router = Router();
-router.use(requireAdmin);
+import { useCallback, useEffect, useState } from 'react';
+import { adminApi, dt, money } from '@/lib/api';
+import { Badge, Empty, ErrorBox, PageHeader, Pager } from '@/components/ui';
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const checkId = (id) => {
-  if (!UUID.test(id)) throw notFound();
-};
+const MONTH_OPTIONS = [1, 3, 6, 12];
 
-// ---------- Dashboard ----------
-router.get(
-  '/stats',
-  ah(async (_req, res) => {
-    const { rows } = await query(`
-      SELECT
-        (SELECT count(*)::int FROM users) AS users,
-        (SELECT count(*)::int FROM users WHERE created_at > now() - interval '7 days') AS new_users_week,
-        (SELECT count(*)::int FROM listings WHERE deleted_at IS NULL AND status = 'active' AND expires_at > now()) AS active_listings,
-        (SELECT count(*)::int FROM listings WHERE deleted_at IS NULL AND status = 'active' AND expires_at > now() AND frame = ANY($1)) AS paid_frame_listings,
-        (SELECT count(*)::int FROM payments WHERE status = 'pending') AS pending_payments,
-        (SELECT count(*)::int FROM listings WHERE deleted_at IS NULL AND status = 'pending_review') AS pending_reviews,
-        (SELECT count(*)::int FROM payments WHERE status = 'pending' AND kind = 'renew') AS pending_renewals,
-        (SELECT COALESCE(sum(amount), 0)::int FROM payments WHERE status = 'confirmed'
-           AND confirmed_at >= date_trunc('month', now())) AS revenue_month,
-        (SELECT COALESCE(sum(amount), 0)::int FROM payments WHERE status = 'confirmed') AS revenue_total,
-        (SELECT count(*)::int FROM lost_found WHERE deleted_at IS NULL AND status = 'active') AS active_lost_found
-    `, [PAID_FRAMES]);
-    const { rows: byType } = await query(
-      `SELECT type, count(*)::int AS n FROM listings WHERE deleted_at IS NULL AND status = 'active' AND expires_at > now() GROUP BY type`
-    );
-    const { rows: daily } = await query(`
-      SELECT to_char(d, 'MM-DD') AS day,
-        COALESCE((SELECT sum(amount)::int FROM payments p WHERE p.status = 'confirmed' AND p.confirmed_at::date = d::date), 0) AS revenue,
-        (SELECT count(*)::int FROM listings l WHERE l.created_at::date = d::date) AS listings
-      FROM generate_series(current_date - 13, current_date, interval '1 day') d ORDER BY d`);
-    res.json({ ...rows[0], byType, daily });
-  })
-);
+export default function UsersPage() {
+  const [q, setQ] = useState('');
+  const [page, setPage] = useState(1);
+  const [data, setData] = useState(null);
+  const [error, setError] = useState('');
+  const [pinResult, setPinResult] = useState(null);
+  const [resettingId, setResettingId] = useState(null);
+  const [plans, setPlans] = useState([]);
+  const [pkgUser, setPkgUser] = useState(null);
 
-// ---------- Төлбөр ----------
-router.get(
-  '/payments',
-  ah(async (req, res) => {
-    const { page, limit, offset } = pageParams(req.query, 20, 100);
-    const status = ['pending', 'confirmed', 'rejected'].includes(req.query.status) ? req.query.status : null;
-    const params = [];
-    let where = 'TRUE';
-    if (status) {
-      params.push(status);
-      where = `p.status = $1`;
+  const load = useCallback(() => {
+    const qs = new URLSearchParams({ page: String(page) });
+    if (q.trim()) qs.set('q', q.trim());
+    adminApi(`/admin/users?${qs}`)
+      .then(setData)
+      .catch((e) => setError(e.message));
+  }, [page, q]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  useEffect(() => {
+    adminApi('/admin/plans')
+      .then((d) => setPlans(d.plans))
+      .catch(() => setPlans([]));
+  }, []);
+
+  const toggleBlock = async (u) => {
+    const text = u.isBlocked
+      ? `${u.name}-ийн бүртгэлийг нээх үү?`
+      : `${u.name}-ийн бүртгэлийг хаах уу? Түүний идэвхтэй бүх зар нуугдана.`;
+    if (!window.confirm(text)) return;
+    try {
+      await adminApi(`/admin/users/${u.id}/block`, { method: 'POST', body: { blocked: !u.isBlocked } });
+      load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Алдаа');
     }
-    if (typeof req.query.q === 'string' && req.query.q.trim()) {
-      params.push(`%${req.query.q.trim()}%`);
-      where += ` AND (p.reference_code ILIKE $${params.length} OR u.phone ILIKE $${params.length})`;
+  };
+
+  const resetPin = async (u) => {
+    if (
+      !window.confirm(
+        `${u.name} (${u.phone})-ийн PIN-ийг шинэчлэх үү?\n\nЗөвхөн тухайн хүн өөрөө утсаар эсвэл Facebook-ээр хандсан бол шинэчилнэ үү.`
+      )
+    )
+      return;
+    setError('');
+    setResettingId(u.id);
+    try {
+      const d = await adminApi(`/auth/admin/users/${u.id}/reset-pin`, { method: 'POST' });
+      setPinResult({ name: d.user.name, phone: d.user.phone, pin: d.pin });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Алдаа');
+    } finally {
+      setResettingId(null);
     }
-    const base = `FROM payments p JOIN users u ON u.id = p.user_id LEFT JOIN listings l ON l.id = p.listing_id WHERE ${where}`;
-    const [{ rows }, { rows: c }] = await Promise.all([
-      query(
-        `SELECT p.*, u.name AS user_name, u.phone AS user_phone, l.title AS listing_title ${base}
-         ORDER BY p.created_at DESC LIMIT ${limit} OFFSET ${offset}`,
-        params
-      ),
-      query(`SELECT count(*)::int AS n ${base}`, params)
-    ]);
-    res.json({ items: rows.map(toPayment), total: c[0].n, page, pages: Math.max(1, Math.ceil(c[0].n / limit)) });
-  })
-);
+  };
 
-// Төлбөр батлах → зар идэвхжинэ / сунгагдана
-router.post(
-  '/payments/:id/confirm',
-  ah(async (req, res) => {
-    checkId(req.params.id);
-    const settings = await getSettings();
-    const days = String(Number(settings.listing_days) || 30);
-    const payment = await tx(async (client) => {
-      const { rows } = await client.query('SELECT * FROM payments WHERE id = $1 FOR UPDATE', [req.params.id]);
-      const p = rows[0];
-      if (!p) throw notFound('Төлбөр олдсонгүй');
-      if (p.status !== 'pending') throw badRequest('Энэ төлбөр аль хэдийн шийдэгдсэн');
-      const { rows: updated } = await client.query(
-        `UPDATE payments SET status = 'confirmed', confirmed_by = $1, confirmed_at = now() WHERE id = $2 RETURNING *`,
-        [req.admin.id, p.id]
-      );
-      if (p.listing_id) {
-        if (p.kind === 'new') {
-          // Шинэ зарын төлбөр батлах = зарыг батлах (шалгалт хүлээж байгаа бол)
-          const { rows: l } = await client.query('SELECT status FROM listings WHERE id = $1', [p.listing_id]);
-          if (l[0]?.status === 'pending_review') await approveListing(client, p.listing_id, req.admin.id, days);
-        } else {
-          await client.query(
-            `UPDATE listings SET status = 'active',
-               expires_at = GREATEST(COALESCE(expires_at, now()), now()) + make_interval(days => $1::int), updated_at = now()
-             WHERE id = $2 AND status IN ('active', 'expired')`,
-            [days, p.listing_id]
-          );
-        }
-      }
-      return updated[0];
-    });
-    res.json({ payment: toPayment(payment) });
-  })
-);
+  return (
+    <div className="flex flex-col gap-5">
+      <PageHeader title="Хэрэглэгчид" subtitle={data ? `${data.total} хэрэглэгч` : ''}>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            setPage(1);
+            load();
+          }}
+          className="flex gap-2"
+        >
+          <label>
+            <span className="sr-only">Хайх</span>
+            <input className="a-input" placeholder="Нэр эсвэл утас" value={q} onChange={(e) => setQ(e.target.value)} />
+          </label>
+          <button className="a-btn-dark" type="submit">
+            Хайх
+          </button>
+        </form>
+      </PageHeader>
+      <ErrorBox text={error} />
 
-router.post(
-  '/payments/:id/reject',
-  ah(async (req, res) => {
-    checkId(req.params.id);
-    const note = z.string().trim().max(300).optional().parse(req.body?.note);
-    const { rows } = await query(
-      `UPDATE payments SET status = 'rejected', note = $1, confirmed_by = $2, confirmed_at = now()
-       WHERE id = $3 AND status = 'pending' RETURNING *`,
-      [note || null, req.admin.id, req.params.id]
-    );
-    if (!rows[0]) throw badRequest('Төлбөр олдсонгүй эсвэл аль хэдийн шийдэгдсэн');
-    res.json({ payment: toPayment(rows[0]) });
-  })
-);
+      {pinResult && (
+        <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border-2 border-line bg-white p-5 shadow-card">
+          <div>
+            <p className="font-bold text-brown-muted">
+              {pinResult.name} ({pinResult.phone})-ийн шинэ түр PIN:
+            </p>
+            <p className="mt-1 text-4xl font-black tracking-[0.4em] text-brown">{pinResult.pin}</p>
+            <p className="mt-2 text-sm font-bold text-brown-muted">
+              Энэ PIN-ийг зөвхөн тухайн хүнд хэлнэ. Энэ цонхыг хаасны дараа PIN дахин харагдахгүй.
+            </p>
+          </div>
+          <button type="button" className="a-btn-dark" onClick={() => setPinResult(null)}>
+            Хаах
+          </button>
+        </div>
+      )}
 
-// ---------- Зарууд ----------
-router.get(
-  '/listings',
-  ah(async (req, res) => {
-    const { page, limit, offset } = pageParams(req.query, 20, 100);
-    const where = [req.query.status === 'deleted' ? 'l.deleted_at IS NOT NULL' : 'l.deleted_at IS NULL'];
-    const params = [];
-    if (LISTING_STATUSES.includes(req.query.status)) {
-      params.push(req.query.status);
-      where.push(`l.status = $${params.length}`);
+      {pkgUser && <PackagePanel user={pkgUser} plans={plans} onClose={() => setPkgUser(null)} onChanged={load} />}
+
+      {!data ? (
+        <p className="font-bold text-brown-muted">Ачаалж байна...</p>
+      ) : data.items.length === 0 ? (
+        <Empty text="Хэрэглэгч олдсонгүй" />
+      ) : (
+        <div className="overflow-x-auto rounded-2xl bg-white shadow-card">
+          <table className="w-full min-w-[1000px]">
+            <thead className="border-b-2 border-line">
+              <tr>
+                <th className="a-th">Нэр</th>
+                <th className="a-th">Утас</th>
+                <th className="a-th">Багц</th>
+                <th className="a-th">Зар</th>
+                <th className="a-th">Төлсөн</th>
+                <th className="a-th">Бүртгүүлсэн</th>
+                <th className="a-th">Сүүлд орсон</th>
+                <th className="a-th" />
+              </tr>
+            </thead>
+            <tbody>
+              {data.items.map((u) => (
+                <tr key={u.id} className="border-b border-line last:border-0">
+                  <td className="a-td font-black">
+                    {u.name} {u.isBlocked && <Badge label="Хаагдсан" cls="bg-coral-soft text-berry-dark" />}
+                  </td>
+                  <td className="a-td">{u.phone}</td>
+                  <td className="a-td">
+                    {u.subscription ? (
+                      <span className="flex flex-col">
+                        <span className="font-black">{u.subscription.planLabel}</span>
+                        <span className="text-xs font-bold text-brown-muted">{dt(u.subscription.expiresAt)} хүртэл</span>
+                      </span>
+                    ) : (
+                      <span className="text-brown-muted">—</span>
+                    )}
+                  </td>
+                  <td className="a-td">{u.listingsCount}</td>
+                  <td className="a-td">{money(u.paidTotal)}</td>
+                  <td className="a-td">{dt(u.createdAt)}</td>
+                  <td className="a-td">{dt(u.lastLoginAt)}</td>
+                  <td className="a-td">
+                    <div className="flex justify-end gap-2">
+                      <button type="button" className="a-btn-ghost" onClick={() => setPkgUser(u)}>
+                        Багц
+                      </button>
+                      <button type="button" className="a-btn-ghost" disabled={resettingId === u.id} onClick={() => resetPin(u)}>
+                        {resettingId === u.id ? '...' : 'PIN шинэчлэх'}
+                      </button>
+                      <button type="button" className={u.isBlocked ? 'a-btn-ok' : 'a-btn-ghost'} onClick={() => toggleBlock(u)}>
+                        {u.isBlocked ? 'Нээх' : 'Хаах'}
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {data && <Pager page={page} pages={data.pages} onPage={setPage} />}
+    </div>
+  );
+}
+
+function PackagePanel({ user, plans, onClose, onChanged }) {
+  const [subs, setSubs] = useState(null);
+  const [planId, setPlanId] = useState(plans[0]?.id || '');
+  const [months, setMonths] = useState(1);
+  const [amount, setAmount] = useState('');
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const loadSubs = useCallback(() => {
+    adminApi(`/admin/users/${user.id}/subscriptions`)
+      .then((d) => setSubs(d.items))
+      .catch((e) => setError(e.message));
+  }, [user.id]);
+
+  useEffect(() => {
+    loadSubs();
+  }, [loadSubs]);
+
+  useEffect(() => {
+    if (!planId && plans[0]) setPlanId(plans[0].id);
+  }, [plans, planId]);
+
+  const plan = plans.find((p) => p.id === planId);
+  const suggested = plan ? plan.prices?.[String(months)] ?? plan.price * months : 0;
+
+  const grant = async (e) => {
+    e.preventDefault();
+    if (!plan) return;
+    const finalAmount = amount === '' ? suggested : Number(amount);
+    if (!window.confirm(`${user.name}-д "${plan.label}" багцыг ${months} сараар ${money(finalAmount)}-өөр идэвхжүүлэх үү?`)) return;
+    setBusy(true);
+    setError('');
+    try {
+      await adminApi(`/admin/users/${user.id}/subscriptions`, {
+        method: 'POST',
+        body: { plan: plan.id, months, amount: finalAmount, note: note.trim() || undefined }
+      });
+      setAmount('');
+      setNote('');
+      loadSubs();
+      onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Алдаа');
+    } finally {
+      setBusy(false);
     }
-    if (LISTING_TYPES.includes(req.query.type)) {
-      params.push(req.query.type);
-      where.push(`l.type = $${params.length}`);
+  };
+
+  const cancel = async (s) => {
+    if (!window.confirm(`"${s.planLabel}" багцыг цуцлах уу? Багцаар оруулсан идэвхтэй зарууд дуусна.`)) return;
+    setError('');
+    try {
+      await adminApi(`/admin/subscriptions/${s.id}/cancel`, { method: 'POST' });
+      loadSubs();
+      onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Алдаа');
     }
-    if (typeof req.query.q === 'string' && req.query.q.trim()) {
-      params.push(`%${req.query.q.trim()}%`);
-      where.push(`(l.title ILIKE $${params.length} OR u.phone ILIKE $${params.length})`);
-    }
-    const w = where.join(' AND ');
-    const [{ rows }, { rows: c }] = await Promise.all([
-      query(
-        `SELECT l.*, u.name AS seller_name, u.phone AS seller_phone,
-           (SELECT url FROM listing_images i WHERE i.listing_id = l.id ORDER BY sort LIMIT 1) AS cover
-         FROM listings l JOIN users u ON u.id = l.user_id WHERE ${w}
-         ORDER BY COALESCE(l.deleted_at, l.created_at) DESC LIMIT ${limit} OFFSET ${offset}`,
-        params
-      ),
-      query(`SELECT count(*)::int AS n FROM listings l JOIN users u ON u.id = l.user_id WHERE ${w}`, params)
-    ]);
-    res.json({ items: rows.map((r) => toListing(r)), total: c[0].n, page, pages: Math.max(1, Math.ceil(c[0].n / limit)) });
-  })
-);
+  };
 
-router.get(
-  '/listings/:id',
-  ah(async (req, res) => {
-    checkId(req.params.id);
-    const { rows } = await query(
-      `SELECT l.*, u.name AS seller_name, u.phone AS seller_phone FROM listings l JOIN users u ON u.id = l.user_id WHERE l.id = $1`,
-      [req.params.id]
-    );
-    if (!rows[0]) throw notFound();
-    const { rows: images } = await query('SELECT url, public_id FROM listing_images WHERE listing_id = $1 ORDER BY sort', [
-      req.params.id
-    ]);
-    const { rows: pays } = await query('SELECT * FROM payments WHERE listing_id = $1 ORDER BY created_at DESC', [req.params.id]);
-    res.json({ listing: toListing(rows[0], images), payments: pays.map(toPayment) });
-  })
-);
+  const isActive = (s) => !s.cancelledAt && new Date(s.expiresAt) > new Date();
 
-router.post(
-  '/listings/:id/status',
-  ah(async (req, res) => {
-    checkId(req.params.id);
-    const body = z
-      .object({ status: z.enum(['active', 'rejected', 'expired', 'sold']), reason: z.string().trim().max(300).optional() })
-      .parse(req.body);
-    const settings = await getSettings();
-    const days = String(Number(settings.listing_days) || 30);
-    const { rows } = await query(
-      `UPDATE listings SET status = $1,
-         reject_reason = CASE WHEN $1 = 'rejected' THEN $2 ELSE reject_reason END,
-         expires_at = CASE WHEN $1 = 'active' AND (expires_at IS NULL OR expires_at < now())
-                           THEN now() + make_interval(days => $3::int) ELSE expires_at END,
-         updated_at = now()
-       WHERE id = $4 RETURNING *`,
-      [body.status, body.reason || null, days, req.params.id]
-    );
-    if (!rows[0]) throw notFound();
-    res.json({ listing: toListing(rows[0]) });
-  })
-);
+  return (
+    <div className="flex flex-col gap-4 rounded-2xl border-2 border-line bg-white p-5 shadow-card">
+      <div className="flex items-center justify-between gap-3">
+        <h2 className="text-lg font-black text-brown">
+          Багц · {user.name} ({user.phone})
+        </h2>
+        <button type="button" className="a-btn-ghost" onClick={onClose}>
+          Хаах
+        </button>
+      </div>
+      <ErrorBox text={error} />
 
-// Хүсэлт батлах — төлбөр байвал хамт баталгаажна
-router.post(
-  '/listings/:id/approve',
-  ah(async (req, res) => {
-    checkId(req.params.id);
-    const settings = await getSettings();
-    const days = Number(settings.listing_days) || 30;
-    const listing = await tx((client) => approveListing(client, req.params.id, req.admin.id, days));
-    res.json({ listing: toListing(listing) });
-  })
-);
+      <form onSubmit={grant} className="grid gap-3 sm:grid-cols-5">
+        <label className="flex flex-col gap-1 text-sm font-black sm:col-span-2">
+          Багц
+          <select className="a-input" value={planId} onChange={(e) => setPlanId(e.target.value)}>
+            {plans.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label} · {p.quota} зар · {money(p.price)}/сар
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex flex-col gap-1 text-sm font-black">
+          Хугацаа
+          <select className="a-input" value={months} onChange={(e) => setMonths(Number(e.target.value))}>
+            {MONTH_OPTIONS.map((m) => (
+              <option key={m} value={m}>
+                {m} сар
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex flex-col gap-1 text-sm font-black">
+          Төлсөн дүн
+          <input
+            className="a-input"
+            inputMode="numeric"
+            placeholder={String(suggested)}
+            value={amount}
+            onChange={(e) => setAmount(e.target.value.replace(/\D/g, ''))}
+          />
+        </label>
+        <div className="flex items-end">
+          <button type="submit" className="a-btn-dark w-full" disabled={busy || !plan}>
+            {busy ? '...' : 'Идэвхжүүлэх'}
+          </button>
+        </div>
+        <label className="flex flex-col gap-1 text-sm font-black sm:col-span-5">
+          Тэмдэглэл (гүйлгээний утга, урамшуулал г.м.)
+          <input className="a-input" maxLength={300} value={note} onChange={(e) => setNote(e.target.value)} />
+        </label>
+        <p className="text-sm font-bold text-brown-muted sm:col-span-5">
+          Санал болгох дүн: {money(suggested)} (3 сар 10% хямд, 12 сар = 10 сарын үнэ). Үнэгүй урамшуулал бол 0 гэж бичнэ.
+          Ижил багц идэвхтэй байвал хугацааг нь сунгана.
+        </p>
+      </form>
 
-router.post(
-  '/listings/:id/reject',
-  ah(async (req, res) => {
-    checkId(req.params.id);
-    const reason = z.string().trim().max(300).optional().parse(req.body?.reason);
-    const listing = await tx((client) => rejectListing(client, req.params.id, req.admin.id, reason));
-    res.json({ listing: toListing(listing) });
-  })
-);
-
-// Шалгалт хүлээж буй хүсэлтүүд — зураг, хүлээгдэж буй төлбөртэй нь
-router.get(
-  '/requests',
-  ah(async (req, res) => {
-    const params = [];
-    let where = `l.deleted_at IS NULL AND l.status = 'pending_review'`;
-    if (LISTING_TYPES.includes(req.query.type)) {
-      params.push(req.query.type);
-      where += ` AND l.type = $1`;
-    }
-    const { rows } = await query(
-      `SELECT l.*, u.name AS seller_name, u.phone AS seller_phone,
-         (SELECT count(*)::int FROM listings x WHERE x.user_id = l.user_id AND x.status = 'active') AS seller_active
-       FROM listings l JOIN users u ON u.id = l.user_id WHERE ${where}
-       ORDER BY l.updated_at ASC LIMIT 100`,
-      params
-    );
-    const ids = rows.map((r) => r.id);
-    const [{ rows: imgs }, { rows: pays }] = ids.length
-      ? await Promise.all([
-          query('SELECT listing_id, url, public_id FROM listing_images WHERE listing_id = ANY($1) ORDER BY sort', [ids]),
-          query(`SELECT * FROM payments WHERE listing_id = ANY($1) AND status = 'pending' AND kind = 'new'`, [ids])
-        ])
-      : [{ rows: [] }, { rows: [] }];
-    const items = rows.map((r) => ({
-      ...toListing(
-        r,
-        imgs.filter((i) => i.listing_id === r.id)
-      ),
-      isReReview: Boolean(r.reviewed_at),
-      sellerActiveCount: r.seller_active,
-      payment: toPayment(pays.find((p) => p.listing_id === r.id)) || null
-    }));
-    res.json({ items });
-  })
-);
-
-// Soft delete — нийтээс нуугдана, "Устгагдсан" табаас сэргээж болно
-router.delete(
-  '/listings/:id',
-  ah(async (req, res) => {
-    checkId(req.params.id);
-    const { rowCount } = await query(
-      `UPDATE listings SET deleted_at = now(), deleted_by = 'admin', updated_at = now() WHERE id = $1 AND deleted_at IS NULL`,
-      [req.params.id]
-    );
-    if (!rowCount) throw notFound();
-    await query(
-      `UPDATE payments SET status = 'rejected', note = 'Админ зарыг устгасан', confirmed_by = $1, confirmed_at = now()
-       WHERE listing_id = $2 AND status = 'pending'`,
-      [req.admin.id, req.params.id]
-    );
-    res.json({ ok: true });
-  })
-);
-
-router.post(
-  '/listings/:id/restore',
-  ah(async (req, res) => {
-    checkId(req.params.id);
-    const { rows } = await query(
-      `UPDATE listings SET deleted_at = NULL, deleted_by = NULL, updated_at = now() WHERE id = $1 AND deleted_at IS NOT NULL RETURNING *`,
-      [req.params.id]
-    );
-    if (!rows[0]) throw notFound();
-    res.json({ listing: toListing(rows[0]) });
-  })
-);
-
-// ---------- Хэрэглэгчид ----------
-router.get(
-  '/users',
-  ah(async (req, res) => {
-    const { page, limit, offset } = pageParams(req.query, 20, 100);
-    const params = [];
-    let where = 'TRUE';
-    if (typeof req.query.q === 'string' && req.query.q.trim()) {
-      params.push(`%${req.query.q.trim()}%`);
-      where = `(u.name ILIKE $1 OR u.phone ILIKE $1)`;
-    }
-    const [{ rows }, { rows: c }] = await Promise.all([
-      query(
-        `SELECT u.*,
-           (SELECT count(*)::int FROM listings l WHERE l.user_id = u.id) AS listings_count,
-           (SELECT COALESCE(sum(amount), 0)::int FROM payments p WHERE p.user_id = u.id AND p.status = 'confirmed') AS paid_total
-         FROM users u WHERE ${where} ORDER BY u.created_at DESC LIMIT ${limit} OFFSET ${offset}`,
-        params
-      ),
-      query(`SELECT count(*)::int AS n FROM users u WHERE ${where}`, params)
-    ]);
-    res.json({
-      items: rows.map((u) => ({
-        id: u.id,
-        name: u.name,
-        phone: u.phone,
-        isBlocked: u.is_blocked,
-        createdAt: u.created_at,
-        lastLoginAt: u.last_login_at,
-        listingsCount: u.listings_count,
-        paidTotal: u.paid_total
-      })),
-      total: c[0].n,
-      page,
-      pages: Math.max(1, Math.ceil(c[0].n / limit))
-    });
-  })
-);
-
-router.post(
-  '/users/:id/block',
-  ah(async (req, res) => {
-    checkId(req.params.id);
-    const blocked = z.boolean().parse(req.body?.blocked);
-    const { rowCount } = await query('UPDATE users SET is_blocked = $1 WHERE id = $2', [blocked, req.params.id]);
-    if (!rowCount) throw notFound();
-    if (blocked) {
-      // Хаагдсан хэрэглэгчийн идэвхтэй зарыг нуух
-      await query(`UPDATE listings SET status = 'rejected', reject_reason = 'Бүртгэл хаагдсан' WHERE user_id = $1 AND status IN ('active', 'pending_review')`, [
-        req.params.id
-      ]);
-      await query(`UPDATE lost_found SET status = 'hidden' WHERE user_id = $1 AND status = 'active'`, [req.params.id]);
-    }
-    res.json({ ok: true });
-  })
-);
-
-// ---------- Алга болсон / олдсон ----------
-router.get(
-  '/lost-found',
-  ah(async (req, res) => {
-    const { page, limit, offset } = pageParams(req.query, 20, 100);
-    const params = [];
-    let where = 'lf.deleted_at IS NULL';
-    if (['active', 'resolved', 'hidden'].includes(req.query.status)) {
-      params.push(req.query.status);
-      where += ' AND lf.status = $1';
-    }
-    const [{ rows }, { rows: c }] = await Promise.all([
-      query(
-        `SELECT lf.*, u.name AS user_name,
-           (SELECT count(*)::int FROM lost_found_sightings s WHERE s.lost_found_id = lf.id) AS sightings_count
-         FROM lost_found lf JOIN users u ON u.id = lf.user_id WHERE ${where}
-         ORDER BY lf.created_at DESC LIMIT ${limit} OFFSET ${offset}`,
-        params
-      ),
-      query(`SELECT count(*)::int AS n FROM lost_found lf WHERE ${where}`, params)
-    ]);
-    res.json({ items: rows.map(toLostFound), total: c[0].n, page, pages: Math.max(1, Math.ceil(c[0].n / limit)) });
-  })
-);
-
-router.post(
-  '/lost-found/:id/status',
-  ah(async (req, res) => {
-    checkId(req.params.id);
-    const status = z.enum(['active', 'resolved', 'hidden']).parse(req.body?.status);
-    const { rowCount } = await query('UPDATE lost_found SET status = $1 WHERE id = $2', [status, req.params.id]);
-    if (!rowCount) throw notFound();
-    res.json({ ok: true });
-  })
-);
-
-// ---------- Тохиргоо ----------
-router.get(
-  '/settings',
-  ah(async (_req, res) => res.json({ settings: await getSettings() }))
-);
-
-const money = z.number().int().min(0).max(100_000_000);
-router.put(
-  '/settings',
-  ah(async (req, res) => {
-    const body = z
-      .object({
-        listing_price: money.optional(),
-        product_price: money.optional(),
-        service_price: money.optional(),
-        listing_days: z.number().int().min(1).max(365).optional(),
-        adopt_price: money.optional(),
-        frame_prices: z.record(z.enum(PAID_FRAMES), money).optional(),
-        bank_info: z
-          .object({
-            bank: z.string().trim().max(60),
-            account: z.string().trim().max(40),
-            holder: z.string().trim().max(80),
-            note: z.string().trim().max(300).default('')
-          })
-          .optional()
-      })
-      .parse(req.body);
-    res.json({ settings: await updateSettings(body) });
-  })
-);
-
-router.post(
-  '/password',
-  ah(async (req, res) => {
-    const body = z
-      .object({ current: z.string().min(1), next: z.string().min(8, 'Шинэ нууц үг 8-аас дээш тэмдэгттэй байна') })
-      .parse(req.body);
-    const { rows } = await query('SELECT password_hash FROM admins WHERE id = $1', [req.admin.id]);
-    if (!(await bcrypt.compare(body.current, rows[0].password_hash))) throw badRequest('Одоогийн нууц үг буруу');
-    await query('UPDATE admins SET password_hash = $1 WHERE id = $2', [await bcrypt.hash(body.next, 10), req.admin.id]);
-    res.json({ ok: true });
-  })
-);
-
-export default router;
+      <div className="flex flex-col gap-2">
+        <h3 className="font-black">Багцын түүх</h3>
+        {subs === null ? (
+          <p className="font-bold text-brown-muted">Ачаалж байна...</p>
+        ) : subs.length === 0 ? (
+          <p className="font-bold text-brown-muted">Багц аваагүй</p>
+        ) : (
+          <ul className="flex flex-col gap-2">
+            {subs.map((s) => (
+              <li key={s.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border-2 border-line px-4 py-3">
+                <span className="flex flex-col">
+                  <span className="font-black">
+                    {s.planLabel} · {s.used ?? 0}/{s.quota} зар
+                  </span>
+                  <span className="text-sm font-bold text-brown-muted">
+                    {dt(s.startsAt)} – {dt(s.expiresAt)} · {money(s.amount)}
+                    {s.note ? ` · ${s.note}` : ''}
+                  </span>
+                </span>
+                {isActive(s) ? (
+                  <button type="button" className="a-btn-ghost" onClick={() => cancel(s)}>
+                    Цуцлах
+                  </button>
+                ) : (
+                  <Badge label={s.cancelledAt ? 'Цуцлагдсан' : 'Дууссан'} cls="bg-sand text-brown-muted" />
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+}

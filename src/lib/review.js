@@ -3,7 +3,8 @@ import { badRequest, notFound } from './http.js';
 /**
  * Админ зарыг батлах. Transaction client дотор дуудна.
  * - Хүлээгдэж буй "new" төлбөр байвал хамт баталгаажуулна
- * - Зар идэвхжинэ. Хугацаа байхгүй/дууссан бол одооноос `days` хоног.
+ * - Багцаар оруулсан зар → багц дуусах хүртэл идэвхтэй
+ * - Бусад: хугацаа байхгүй/дууссан бол одооноос `days` хоног
  *   (Идэвхтэй байхдаа засагдаад дахин шалгалтад орсон зарын үлдсэн хугацаа хадгалагдана.)
  */
 export async function approveListing(client, listingId, adminId, days) {
@@ -12,6 +13,15 @@ export async function approveListing(client, listingId, adminId, days) {
   if (!listing) throw notFound('Зар олдсонгүй');
   if (listing.status !== 'pending_review') throw badRequest('Энэ зар шалгалт хүлээгээгүй байна');
 
+  let until = null;
+  if (listing.subscription_id) {
+    const { rows: s } = await client.query(
+      'SELECT expires_at FROM subscriptions WHERE id = $1 AND cancelled_at IS NULL AND expires_at > now()',
+      [listing.subscription_id]
+    );
+    until = s[0]?.expires_at || null;
+  }
+
   await client.query(
     `UPDATE payments SET status = 'confirmed', confirmed_by = $1, confirmed_at = now()
      WHERE listing_id = $2 AND kind = 'new' AND status = 'pending'`,
@@ -19,10 +29,12 @@ export async function approveListing(client, listingId, adminId, days) {
   );
   const { rows: updated } = await client.query(
     `UPDATE listings SET status = 'active', reject_reason = NULL, reviewed_at = now(), updated_at = now(),
-       expires_at = CASE WHEN expires_at IS NULL OR expires_at < now()
-                         THEN now() + make_interval(days => $1::int) ELSE expires_at END
+       expires_at = CASE
+         WHEN $3::timestamptz IS NOT NULL THEN $3::timestamptz
+         WHEN expires_at IS NULL OR expires_at < now() THEN now() + make_interval(days => $1::int)
+         ELSE expires_at END
      WHERE id = $2 RETURNING *`,
-    [days, listingId]
+    [days, listingId, until]
   );
   return updated[0];
 }

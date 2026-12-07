@@ -1,4 +1,5 @@
 import { PAID_FRAMES } from './constants.js';
+import { PLANS } from './plans.js';
 
 /** DB мөрийг API хариу руу хөрвүүлнэ (camelCase) */
 export function toListing(row, images) {
@@ -30,6 +31,7 @@ export function toListing(row, images) {
     sellerName: row.seller_name ?? undefined,
     sellerPhone: row.seller_phone ?? undefined,
     attrs: row.attrs || {},
+    subscriptionId: row.subscription_id ?? null,
     deletedAt: row.deleted_at ?? null,
     deletedBy: row.deleted_by ?? null,
     cover: row.cover ?? images?.[0]?.url ?? null,
@@ -54,6 +56,26 @@ export function toPayment(row) {
     listingTitle: row.listing_title ?? undefined,
     userName: row.user_name ?? undefined,
     userPhone: row.user_phone ?? undefined
+  };
+}
+
+export function toSubscription(row) {
+  if (!row) return null;
+  const plan = PLANS[row.plan];
+  return {
+    id: row.id,
+    userId: row.user_id,
+    plan: row.plan,
+    planLabel: plan?.label ?? row.plan,
+    listingType: plan?.type ?? null,
+    quota: plan?.quota ?? 0,
+    used: row.used ?? undefined,
+    startsAt: row.starts_at,
+    expiresAt: row.expires_at,
+    amount: row.amount,
+    note: row.note,
+    cancelledAt: row.cancelled_at ?? null,
+    createdAt: row.created_at
   };
 }
 

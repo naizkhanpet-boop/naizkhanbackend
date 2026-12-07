@@ -6,7 +6,7 @@ export const DEFAULT_SETTINGS = {
   listing_price_low: 3000, // амьтны зар (үнэ нь босго хүртэл)
   low_price_threshold: 100000, // энэ үнэ хүртэлх амьтанд хямд үнэ
   product_price: 2000, // бараа (хувь хүн)
-  service_price: 15000, // үйлчилгээ (сарын байршуулалт)
+  service_price: 15000, // үйлчилгээ (багцгүй үед нэг зар)
   listing_days: 30,
   adopt_price: 0,
   adopt_max_active: 3, // нэг хэрэглэгчийн зэрэг идэвхтэй үрчлүүлэх зар
@@ -63,28 +63,31 @@ export function basePrice({ type, category, price }, settings) {
 
 /**
  * Зарын төлбөр: суурь үнэ + төлбөртэй frame.
- * firstFree=true бол суурь үнэ 0 (frame-ийн төлбөр хэвээр).
+ * - packageLabel: багцаар хамрагдсан → суурь үнэ 0 (frame-ийн төлбөр хэвээр)
+ * - firstFree: анхны үнэгүй зар → суурь үнэ 0
+ * - quotaFullLabel: багц дүүрсэн тул энгийн үнээр тооцож буйг тайлбарлана
  */
-export function priceFor(listing, settings, { firstFree = false } = {}) {
+export function priceFor(listing, settings, { firstFree = false, packageLabel = null, quotaFullLabel = null } = {}) {
   const fullBase = basePrice(listing, settings);
-  const appliedFree = firstFree && fullBase > 0;
-  const base = appliedFree ? 0 : fullBase;
+  const covered = Boolean(packageLabel) && fullBase > 0;
+  const appliedFree = !covered && firstFree && fullBase > 0;
+  const base = covered || appliedFree ? 0 : fullBase;
   const frameFee = listing.type === 'pet' ? Number(settings.frame_prices?.[listing.frame] || 0) : 0;
   const days = settings.listing_days;
   const label = listing.type === 'service' ? `Үйлчилгээний хуудас (${days} хоног)` : `Зар байршуулах (${days} хоног)`;
 
   const breakdown = [];
-  if (appliedFree) breakdown.push({ label: `${label} — анхны зар үнэгүй`, amount: 0 });
-  else if (base > 0) breakdown.push({ label, amount: base });
+  if (covered) breakdown.push({ label: `Багц: ${packageLabel}`, amount: 0 });
+  else if (appliedFree) breakdown.push({ label: `${label} — анхны зар үнэгүй`, amount: 0 });
+  else if (base > 0) breakdown.push({ label: quotaFullLabel ? `${label} — ${quotaFullLabel}` : label, amount: base });
   if (frameFee > 0) breakdown.push({ label: `Төлбөртэй frame: ${FRAME_NAMES[listing.frame] || listing.frame}`, amount: frameFee });
 
-  return { amount: base + frameFee, breakdown, firstFree: appliedFree };
+  return { amount: base + frameFee, breakdown, firstFree: appliedFree, covered };
 }
 
 /**
  * Хэрэглэгч анхны үнэгүй зараа ашиглах эрхтэй эсэх.
- * Үрчлүүлэхээс бусад зар (устгасан ч гэсэн) нэг ч удаа оруулж байгаагүй бол эрхтэй —
- * устгаад дахин оруулж үнэгүй авахыг хаана.
+ * Үрчлүүлэхээс бусад зар (устгасан ч гэсэн) нэг ч удаа оруулж байгаагүй бол эрхтэй.
  */
 export async function isFirstFreeEligible(client, userId, settings) {
   if (settings.first_listing_free === false) return false;

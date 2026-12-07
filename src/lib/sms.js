@@ -10,7 +10,7 @@ import { config } from '../config.js';
  * баримт бичгийн дагуу засаарай (URL, header, body-ийн талбарын нэр).
  */
 export async function sendOtpSms(phone, code) {
-  const text = `Naizkhan.love баталгаажуулах код: ${code}. 5 минутын дотор оруулна уу.`;
+  const text = `Naizkhan.shop баталгаажуулах код: ${code}. 5 минутын дотор оруулна уу.`;
 
   if (config.otpDevMode) {
     console.log(`📱 [DEV OTP] ${phone}: ${code}`);

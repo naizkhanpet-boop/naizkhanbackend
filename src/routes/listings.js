@@ -13,7 +13,8 @@ import {
   PHONE_REGEX
 } from '../lib/constants.js';
 import { countOpenAdopts, getSettings, isFirstFreeEligible, priceFor } from '../lib/settings.js';
-import { toListing, toPayment } from '../lib/mappers.js';
+import { activeSubscriptions, findSubscriptionFor } from '../lib/plans.js';
+import { toListing, toPayment, toSubscription } from '../lib/mappers.js';
 import { destroyImages } from '../lib/cloudinary.js';
 import { requireUser, optionalUser } from '../middleware/auth.js';
 import { notifyEditedListing, notifyNewListing, notifyRenewal } from '../lib/notify.js';
@@ -140,6 +141,19 @@ async function resolveNewUploads(client, publicIds, userId) {
   return new Map(rows.map((r) => [r.public_id, r.url]));
 }
 
+/** Зарын төлбөрийг тооцно: багц → анхны үнэгүй зар → энгийн үнэ */
+async function computePricing(client, userId, data, settings) {
+  const isAdopt = data.type === 'pet' && data.category === 'adopt';
+  const pkg = isAdopt ? null : await findSubscriptionFor(client, userId, data.type, data.category);
+  if (pkg && !pkg.full) {
+    const pricing = priceFor(data, settings, { packageLabel: `${pkg.plan.label} (${pkg.used + 1}/${pkg.plan.quota})` });
+    return { pricing, subscriptionId: pkg.sub.id };
+  }
+  const firstFree = !isAdopt && (await isFirstFreeEligible(client, userId, settings));
+  const quotaFullLabel = pkg?.full ? `багцын хязгаар (${pkg.used}/${pkg.plan.quota}) дүүрсэн` : null;
+  return { pricing: priceFor(data, settings, { firstFree, quotaFullLabel }), subscriptionId: null };
+}
+
 // ---------- Нийтийн ----------
 
 router.get(
@@ -206,10 +220,9 @@ router.post(
   ah(async (req, res) => {
     const data = quoteSchema.parse(req.body);
     if (data.type !== 'pet') data.frame = 'paw';
-    const settings = await getSettings();
     const isAdopt = data.type === 'pet' && data.category === 'adopt';
-    const firstFree = !isAdopt && (await isFirstFreeEligible({ query }, req.user.id, settings));
-    const pricing = priceFor({ ...data, price: isAdopt ? null : data.price ?? null }, settings, { firstFree });
+    const settings = await getSettings();
+    const { pricing } = await computePricing({ query }, req.user.id, { ...data, price: isAdopt ? null : data.price ?? null }, settings);
     res.json(pricing);
   })
 );
@@ -225,10 +238,12 @@ router.get(
       `SELECT * FROM payments WHERE user_id = $1 AND status = 'pending' ORDER BY created_at DESC`,
       [req.user.id]
     );
+    const subs = await activeSubscriptions({ query }, req.user.id);
     const pendingByListing = new Map();
     for (const p of pays) if (!pendingByListing.has(p.listing_id)) pendingByListing.set(p.listing_id, toPayment(p));
     res.json({
-      items: rows.map((r) => ({ ...toListing(r), pendingPayment: pendingByListing.get(r.id) || null }))
+      items: rows.map((r) => ({ ...toListing(r), pendingPayment: pendingByListing.get(r.id) || null })),
+      subscriptions: subs.map(toSubscription)
     });
   })
 );
@@ -269,7 +284,7 @@ router.post(
     // Бүх шинэ зар (амьтан, бараа, үйлчилгээ) админы шалгалтад орно.
     // Төлбөртэй бол хүлээгдэж буй төлбөр үүснэ — админ батлахад хамт баталгаажна.
     const result = await tx(async (client) => {
-      // Нэг хэрэглэгчийн зэрэг хүсэлтийг дараалуулна (анхны үнэгүй зар, үрчлэлтийн хязгаарыг давхар ашиглахаас сэргийлнэ)
+      // Нэг хэрэглэгчийн зэрэг хүсэлтийг дараалуулна (анхны үнэгүй зар, багцын хязгаар, үрчлэлтийн хязгаар)
       await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [req.user.id]);
 
       if (isAdopt) {
@@ -277,19 +292,18 @@ router.post(
         const open = await countOpenAdopts(client, req.user.id);
         if (open >= max) {
           throw badRequest(
-            `Нэг хэрэглэгч зэрэг ${max} хүртэл үрчлүүлэх зартай байна. Үрчлэгдсэн амьтны зарыг "Зарагдсан" гэж тэмдэглэх эсвэл устгана уу.`
+            `Нэг хэрэглэгч зэрэг ${max} хүртэл үрчлүүлэх зартай байна. Үрчлэгдсэн амьтны зарыг "Үрчлэгдсэн" гэж тэмдэглэх эсвэл устгана уу.`
           );
         }
       }
 
-      const firstFree = !isAdopt && (await isFirstFreeEligible(client, req.user.id, settings));
-      const pricing = priceFor(data, settings, { firstFree });
+      const { pricing, subscriptionId } = await computePricing(client, req.user.id, data, settings);
 
       const urlMap = await resolveNewUploads(client, data.images, req.user.id);
       const { rows } = await client.query(
         `INSERT INTO listings (user_id, type, category, animal, title, description, breed, age_months, gender,
-           vaccinated, has_documents, price, district, contact_phone, frame, status, expires_at, attrs, first_free)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'pending_review',NULL,$16::jsonb,$17) RETURNING *`,
+           vaccinated, has_documents, price, district, contact_phone, frame, status, expires_at, attrs, first_free, subscription_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'pending_review',NULL,$16::jsonb,$17,$18) RETURNING *`,
         [
           req.user.id,
           data.type,
@@ -307,7 +321,8 @@ router.post(
           data.contactPhone,
           data.frame,
           JSON.stringify(attrs),
-          pricing.firstFree
+          pricing.firstFree,
+          subscriptionId
         ]
       );
       const listing = rows[0];
@@ -337,14 +352,15 @@ router.post(
       listing: toListing(result.listing, images),
       payment: toPayment(result.payment),
       bank: result.payment ? settings.bank_info : null,
-      firstFree: result.pricing.firstFree
+      firstFree: result.pricing.firstFree,
+      covered: result.pricing.covered
     });
   })
 );
 
 // ---------- Засах ----------
 // Идэвхтэй зарыг засвал → дахин шалгалтад (төлбөргүй, үлдсэн хугацаа хадгалагдана)
-// Татгалзсан зарыг засвал → дахин илгээгдэнэ (өмнө нь төлөөгүй бол шинэ төлбөр үүснэ; анхны үнэгүй зар бол суурь үнэ 0 хэвээр)
+// Татгалзсан зарыг засвал → дахин илгээгдэнэ (өмнө нь төлөөгүй бол шинэ төлбөр; анхны үнэгүй зар, багцын зар бол суурь үнэ 0 хэвээр)
 
 router.patch(
   '/:id',
@@ -407,7 +423,10 @@ router.patch(
         if (!paid.length) {
           const settings = await getSettings();
           const current = { ...listing, price: data.price !== undefined && !isAdopt ? data.price : listing.price };
-          const { amount, breakdown } = priceFor(current, settings, { firstFree: listing.first_free === true });
+          const { amount, breakdown } = priceFor(current, settings, {
+            firstFree: listing.first_free === true,
+            packageLabel: listing.subscription_id ? 'багцаар' : null
+          });
           if (amount > 0) {
             const { rows: p } = await client.query(
               `INSERT INTO payments (user_id, listing_id, kind, amount, breakdown, reference_code)
@@ -451,7 +470,7 @@ router.patch(
   })
 );
 
-// Зарагдсан / үрчлэгдсэн гэж тэмдэглэх
+// Зарагдсан / үрчлэгдсэн гэж тэмдэглэх (багцын хязгаараас чөлөөлөгдөнө)
 router.post(
   '/:id/sold',
   requireUser,
@@ -463,7 +482,7 @@ router.post(
   })
 );
 
-// Сунгах — шинэ төлбөр үүсгэнэ (үнэгүй бол шууд сунгана). Сунгалтад анхны зарын хөнгөлөлт үйлчлэхгүй.
+// Сунгах — багцын зар бол багцын хугацаа хүртэл үнэгүй; бусад нь шинэ төлбөр (үнэгүй бол шууд сунгана)
 router.post(
   '/:id/renew',
   requireUser,
@@ -477,6 +496,22 @@ router.post(
     );
     const settings = await getSettings();
     if (pending[0]) return res.json({ payment: toPayment(pending[0]), bank: settings.bank_info });
+
+    if (listing.subscription_id) {
+      const { rows: s } = await query(
+        'SELECT expires_at FROM subscriptions WHERE id = $1 AND cancelled_at IS NULL AND expires_at > now()',
+        [listing.subscription_id]
+      );
+      if (s[0]) {
+        await query(`UPDATE listings SET status = 'active', expires_at = $1, updated_at = now() WHERE id = $2`, [
+          s[0].expires_at,
+          listing.id
+        ]);
+        return res.json({ payment: null, renewed: true });
+      }
+      // Багц дууссан → энгийн зар болж, энгийн үнээр сунгана
+      await query('UPDATE listings SET subscription_id = NULL WHERE id = $1', [listing.id]);
+    }
 
     const { amount, breakdown } = priceFor(listing, settings);
     const days = Number(settings.listing_days) || 30;
